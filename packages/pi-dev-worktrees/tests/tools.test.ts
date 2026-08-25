@@ -13,6 +13,7 @@ vi.mock("../src/devcontainer.js", () => ({
   readStartupOutcome: vi.fn().mockReturnValue({ outcome: null }),
   findDevcontainerConfig: vi.fn().mockReturnValue("/project/.devcontainer/devcontainer.json"),
   findContainerIdByLabel: vi.fn(),
+  isComposeDevcontainerConfig: vi.fn().mockReturnValue(false),
   generateOverrideJson: vi.fn(),
   startContainer: vi.fn(),
   stopContainer: vi.fn().mockReturnValue({ stopped: true, containerId: "abc123" }),

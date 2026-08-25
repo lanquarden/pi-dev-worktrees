@@ -54,6 +54,7 @@ import {
   containerLogPath,
   readStartupOutcome,
   findContainerIdByLabel,
+  isComposeDevcontainerConfig,
 } from "./devcontainer.js";
 import {
   emitWorkspaceCreated,
@@ -392,7 +393,14 @@ function reconcileRestoredDevcontainer(
     ? restored.remoteWorkspaceFolder ?? outcome.remoteWorkspaceFolder
     : outcome.remoteWorkspaceFolder;
   const differentWorkspace = restored.workspace !== devcontainerRoot;
-  const mismatchedMount = Boolean(remoteWorkspace && remoteWorkspace !== devcontainerRoot);
+  // Compose containers legitimately mount the workspace at a path different
+  // from the host (the user's compose file decides), so a differing
+  // remoteWorkspaceFolder is expected there, not a mismatch (issue #20).
+  // The probe below still validates that the path exists in the container.
+  const composeRoot = isComposeDevcontainerConfig(devcontainerRoot);
+  const mismatchedMount = Boolean(
+    remoteWorkspace && remoteWorkspace !== devcontainerRoot && !composeRoot,
+  );
 
   if (!differentWorkspace && !mismatchedMount) {
     if (restored.starting) return;
