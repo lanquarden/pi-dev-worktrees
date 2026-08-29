@@ -28,6 +28,18 @@ pi install npm:@lanquarden/pi-dev-worktrees
 
 ## Devcontainer behavior
 
+Devcontainer autostart is opt-in. Add `.devcontainer/devcontainer-autostart.json` with this content:
+
+```json
+{
+  "autoStart": true
+}
+```
+
+A root-level `devcontainer-autostart.json` also works. The `.devcontainer/` file takes precedence. Managed mode resolves both paths from the Git root. External mode resolves them from the exact session cwd. The extension does not search parent directories. Global `devcontainer.enabled: false` overrides project autostart.
+
+The `off` and `stop` commands apply to the current runtime. If project autostart is active, the next runtime enables targeting again. To disable autostart durably, remove both files or set `"autoStart": false` in the preferred file.
+
 The extension generates `.pi/devcontainer.override.json` (a complete config, since `--override-config` *replaces* the base config) and passes it to `devcontainer up`:
 
 - **Image / Dockerfile configs** — the override adds `workspaceMount` + `workspaceFolder` pointing at the session's workspace path, so the workspace is mounted transparently (container path == host path). File-tool path mapping is then a no-op and bash routing is unambiguous.
@@ -68,7 +80,7 @@ Plain-pi status shows only `container:starting` or `container:on`. TUI bash rows
 | `/worktree init` | Interactively create `.wtp.yml` |
 | `/worktree hooks ...` | Manage post-create hooks |
 | `/devcontainer on` | Start or reuse the devcontainer |
-| `/devcontainer off` | Disable container targeting (leaves container running) |
+| `/devcontainer off` | Disable container targeting for this runtime (leaves container running) |
 | `/devcontainer stop` | Stop the container entirely |
 | `/devcontainer rebuild` | Rebuild the container image (`--build-no-cache`) |
 | `/devcontainer logs` | Tail the startup log |

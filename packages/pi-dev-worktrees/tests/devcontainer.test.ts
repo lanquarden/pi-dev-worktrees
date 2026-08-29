@@ -15,6 +15,11 @@ import {
   stripJsonComments,
   readStartupOutcome,
   isComposeDevcontainerConfig,
+  readDevcontainerAutostart,
+  readDevcontainerConfigFile,
+  claimContainerStartup,
+  releaseContainerStartup,
+  containerStartLockPath,
 } from "../src/devcontainer.js";
 
 function makeTempDir(): string {
@@ -57,6 +62,85 @@ describe("findDevcontainerConfig", () => {
     expect(findDevcontainerConfig(dir)).toBe(
       join(dir, ".devcontainer", "devcontainer.json"),
     );
+  });
+});
+
+// ── devcontainer autostart config ───────────────────────────────────────────
+
+describe("readDevcontainerAutostart", () => {
+  let dir: string;
+  beforeEach(() => { dir = makeTempDir(); });
+  afterEach(() => rmSync(dir, { recursive: true, force: true }));
+
+  it("is inactive when neither supported file exists", () => {
+    expect(readDevcontainerAutostart(dir)).toEqual({ status: "missing" });
+  });
+
+  it("reads the root-level fallback", () => {
+    const path = join(dir, "devcontainer-autostart.json");
+    writeFileSync(path, JSON.stringify({ autoStart: true }));
+    expect(readDevcontainerAutostart(dir)).toEqual({ status: "active", path });
+  });
+
+  it("prefers the .devcontainer file and does not fall through when inactive", () => {
+    mkdirSync(join(dir, ".devcontainer"));
+    const preferred = join(dir, ".devcontainer", "devcontainer-autostart.json");
+    writeFileSync(preferred, JSON.stringify({ autoStart: false }));
+    writeFileSync(join(dir, "devcontainer-autostart.json"), JSON.stringify({ autoStart: true }));
+    expect(readDevcontainerAutostart(dir)).toEqual({ status: "inactive", path: preferred });
+  });
+
+  it("reports invalid JSON from the preferred file without falling through", () => {
+    mkdirSync(join(dir, ".devcontainer"));
+    const preferred = join(dir, ".devcontainer", "devcontainer-autostart.json");
+    writeFileSync(preferred, "{invalid");
+    writeFileSync(join(dir, "devcontainer-autostart.json"), JSON.stringify({ autoStart: true }));
+    const result = readDevcontainerAutostart(dir);
+    expect(result.status).toBe("invalid");
+    expect(result).toMatchObject({ path: preferred });
+  });
+
+  it("requires a JSON object and explicit autoStart true", () => {
+    const path = join(dir, "devcontainer-autostart.json");
+    writeFileSync(path, "[]");
+    expect(readDevcontainerAutostart(dir).status).toBe("invalid");
+    writeFileSync(path, "{}");
+    expect(readDevcontainerAutostart(dir)).toEqual({ status: "inactive", path });
+  });
+});
+
+describe("readDevcontainerConfigFile", () => {
+  let dir: string;
+  beforeEach(() => { dir = makeTempDir(); });
+  afterEach(() => rmSync(dir, { recursive: true, force: true }));
+
+  it("reads comments and trailing commas as JSONC", () => {
+    const path = join(dir, "devcontainer.json");
+    writeFileSync(path, "{\n // comment\n \"image\": \"alpine\",\n}");
+    expect(readDevcontainerConfigFile(path)).toEqual({ ok: true, config: { image: "alpine" } });
+  });
+
+  it("rejects malformed content and non-object values", () => {
+    const path = join(dir, "devcontainer.json");
+    writeFileSync(path, "nope");
+    expect(readDevcontainerConfigFile(path).ok).toBe(false);
+    writeFileSync(path, "[]");
+    expect(readDevcontainerConfigFile(path).ok).toBe(false);
+  });
+});
+
+describe("container startup lock", () => {
+  let dir: string;
+  beforeEach(() => { dir = makeTempDir(); });
+  afterEach(() => rmSync(dir, { recursive: true, force: true }));
+
+  it("allows only one claimant until release", () => {
+    expect(claimContainerStartup(dir)).toBe(true);
+    expect(existsSync(containerStartLockPath(dir))).toBe(true);
+    expect(claimContainerStartup(dir)).toBe(false);
+    releaseContainerStartup(dir);
+    expect(claimContainerStartup(dir)).toBe(true);
+    releaseContainerStartup(dir);
   });
 });
 

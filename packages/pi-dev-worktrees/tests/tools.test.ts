@@ -14,6 +14,10 @@ vi.mock("../src/devcontainer.js", () => ({
   findDevcontainerConfig: vi.fn().mockReturnValue("/project/.devcontainer/devcontainer.json"),
   findContainerIdByLabel: vi.fn(),
   isComposeDevcontainerConfig: vi.fn().mockReturnValue(false),
+  readDevcontainerAutostart: vi.fn().mockReturnValue({ status: "missing" }),
+  readDevcontainerConfigFile: vi.fn().mockReturnValue({ ok: true, config: {} }),
+  claimContainerStartup: vi.fn().mockReturnValue(true),
+  releaseContainerStartup: vi.fn(),
   generateOverrideJson: vi.fn(),
   startContainer: vi.fn(),
   stopContainer: vi.fn().mockReturnValue({ stopped: true, containerId: "abc123" }),
@@ -201,6 +205,9 @@ beforeEach(async () => {
   vi.mocked(devcontainer.probeContainer).mockReturnValue(false);
   vi.mocked(devcontainer.readStartupOutcome).mockReturnValue({ outcome: null });
   vi.mocked(devcontainer.findDevcontainerConfig).mockReturnValue("/project/.devcontainer/devcontainer.json");
+  vi.mocked(devcontainer.readDevcontainerAutostart).mockReturnValue({ status: "missing" });
+  vi.mocked(devcontainer.readDevcontainerConfigFile).mockReturnValue({ ok: true, config: {} });
+  vi.mocked(devcontainer.claimContainerStartup).mockReturnValue(true);
   vi.mocked(devcontainer.stopContainer).mockReturnValue({ stopped: true, containerId: "abc123" });
   execSyncMock.mockImplementation((cmd: string) => {
     if (cmd.includes("rev-parse")) return "/project";
@@ -634,6 +641,7 @@ describe("capability gating", () => {
     const session = await import("../src/session.js");
     const devcontainer = await import("../src/devcontainer.js");
     vi.mocked(config.isDevcontainerEnabled).mockReturnValue(false);
+    vi.mocked(devcontainer.readDevcontainerAutostart).mockClear();
     vi.mocked(session.loadState).mockReturnValueOnce({ devcontainer: { enabled: true, workspace: "/old" } });
     const disabledPi = createMockPi();
     const { default: register } = await import("../src/index.js");
@@ -641,6 +649,7 @@ describe("capability gating", () => {
     await disabledPi._emit("session_start", {}, makeMockCtx());
 
     expect((session.state as any).devcontainer).toBeUndefined();
+    expect(devcontainer.readDevcontainerAutostart).not.toHaveBeenCalled();
     expect(devcontainer.stopContainer).not.toHaveBeenCalled();
     expect(devcontainer.probeContainer).not.toHaveBeenCalled();
     expect(devcontainer.startContainer).not.toHaveBeenCalled();
@@ -678,6 +687,231 @@ describe("capability gating", () => {
   });
 });
 
+
+describe("devcontainer autostart", () => {
+  it("starts automatically from an active project file", async () => {
+    const config = await import("../src/config.js");
+    const devcontainer = await import("../src/devcontainer.js");
+    vi.mocked(config.areWorktreesEnabled).mockReturnValue(false);
+    vi.mocked(devcontainer.readDevcontainerAutostart).mockReturnValue({
+      status: "active",
+      path: "/project/packages/api/.devcontainer/devcontainer-autostart.json",
+    });
+    vi.mocked(devcontainer.findDevcontainerConfig).mockReturnValue(
+      "/project/packages/api/.devcontainer/devcontainer.json",
+    );
+    vi.mocked(devcontainer.startContainer).mockClear();
+
+    const p = createMockPi();
+    const { default: register } = await import("../src/index.js");
+    register(p as any);
+    const ctx = makeMockCtx();
+    ctx.cwd = "/project/packages/api";
+    await p._emit("session_start", {}, ctx);
+
+    expect(devcontainer.readDevcontainerAutostart).toHaveBeenCalledWith("/project/packages/api");
+    expect(devcontainer.readDevcontainerConfigFile).toHaveBeenCalledWith(
+      "/project/packages/api/.devcontainer/devcontainer.json",
+    );
+    expect(devcontainer.startContainer).toHaveBeenCalledWith(
+      "/project/packages/api", true, false, "/project",
+    );
+  });
+
+  it("reuses a responsive container instead of starting one", async () => {
+    const devcontainer = await import("../src/devcontainer.js");
+    vi.mocked(devcontainer.readDevcontainerAutostart).mockReturnValue({
+      status: "active",
+      path: "/project/.devcontainer/devcontainer-autostart.json",
+    });
+    vi.mocked(devcontainer.probeContainer).mockReturnValue(true);
+    vi.mocked(devcontainer.startContainer).mockClear();
+
+    const p = createMockPi();
+    const { default: register } = await import("../src/index.js");
+    register(p as any);
+    const ctx = makeMockCtx();
+    await p._emit("session_start", {}, ctx);
+
+    expect(devcontainer.startContainer).not.toHaveBeenCalled();
+    expect(ctx.ui.notify).toHaveBeenCalledWith(expect.stringMatching(/reusing running container/i), "info");
+  });
+
+  it("warns and remains inactive for an invalid autostart file", async () => {
+    const devcontainer = await import("../src/devcontainer.js");
+    vi.mocked(devcontainer.readDevcontainerAutostart).mockReturnValue({
+      status: "invalid",
+      path: "/project/.devcontainer/devcontainer-autostart.json",
+      error: "bad JSON",
+    });
+    vi.mocked(devcontainer.startContainer).mockClear();
+
+    const p = createMockPi();
+    const { default: register } = await import("../src/index.js");
+    register(p as any);
+    const ctx = makeMockCtx();
+    await p._emit("session_start", {}, ctx);
+
+    expect(devcontainer.startContainer).not.toHaveBeenCalled();
+    expect(ctx.ui.notify).toHaveBeenCalledWith(expect.stringMatching(/Invalid devcontainer autostart file.*bad JSON/i), "warning");
+  });
+
+  it("validates the devcontainer config before generating artifacts", async () => {
+    const devcontainer = await import("../src/devcontainer.js");
+    vi.mocked(devcontainer.readDevcontainerAutostart).mockReturnValue({
+      status: "active",
+      path: "/project/.devcontainer/devcontainer-autostart.json",
+    });
+    vi.mocked(devcontainer.readDevcontainerConfigFile).mockReturnValue({ ok: false, error: "bad config" });
+    vi.mocked(devcontainer.generateOverrideJson).mockClear();
+
+    const p = createMockPi();
+    const { default: register } = await import("../src/index.js");
+    register(p as any);
+    const ctx = makeMockCtx();
+    await p._emit("session_start", {}, ctx);
+
+    expect(devcontainer.generateOverrideJson).not.toHaveBeenCalled();
+    expect(ctx.ui.notify).toHaveBeenCalledWith(expect.stringMatching(/Invalid devcontainer config.*bad config/i), "warning");
+  });
+
+  it("does not generate artifacts when the devcontainer CLI is missing", async () => {
+    const devcontainer = await import("../src/devcontainer.js");
+    vi.mocked(devcontainer.readDevcontainerAutostart).mockReturnValue({
+      status: "active",
+      path: "/project/.devcontainer/devcontainer-autostart.json",
+    });
+    execSyncMock.mockImplementation((cmd: string) => {
+      if (cmd.includes("devcontainer --version")) throw new Error("not found");
+      if (cmd.includes("rev-parse")) return "/project";
+      if (cmd.includes("remote get-url")) return "";
+      return "";
+    });
+    vi.mocked(devcontainer.generateOverrideJson).mockClear();
+
+    const p = createMockPi();
+    const { default: register } = await import("../src/index.js");
+    register(p as any);
+    const ctx = makeMockCtx();
+    await p._emit("session_start", {}, ctx);
+
+    expect(devcontainer.generateOverrideJson).not.toHaveBeenCalled();
+    expect(ctx.ui.notify).toHaveBeenCalledWith(expect.stringMatching(/CLI not found/i), "warning");
+  });
+
+  it("waits for another session startup without replacing its container", async () => {
+    const devcontainer = await import("../src/devcontainer.js");
+    vi.mocked(devcontainer.readDevcontainerAutostart).mockReturnValue({
+      status: "active",
+      path: "/project/.devcontainer/devcontainer-autostart.json",
+    });
+    vi.mocked(devcontainer.claimContainerStartup).mockReturnValue(false);
+    vi.mocked(devcontainer.generateOverrideJson).mockClear();
+    vi.mocked(devcontainer.stopContainer).mockClear();
+    vi.mocked(devcontainer.startContainer).mockClear();
+
+    const p = createMockPi();
+    const { default: register } = await import("../src/index.js");
+    register(p as any);
+    const ctx = makeMockCtx();
+    await p._emit("session_start", {}, ctx);
+
+    expect(devcontainer.generateOverrideJson).not.toHaveBeenCalled();
+    expect(devcontainer.stopContainer).not.toHaveBeenCalled();
+    expect(devcontainer.startContainer).not.toHaveBeenCalled();
+    expect(ctx.ui.notify).toHaveBeenCalledWith(expect.stringMatching(/already in progress/i), "info");
+  });
+
+  it("does not reuse a restored container ID from another workspace", async () => {
+    const session = await import("../src/session.js");
+    const devcontainer = await import("../src/devcontainer.js");
+    vi.mocked(session.loadState).mockReturnValueOnce({
+      devcontainer: { enabled: false, workspace: "/old", containerId: "wrong-id" },
+    });
+    vi.mocked(devcontainer.readDevcontainerAutostart).mockReturnValue({
+      status: "active",
+      path: "/project/.devcontainer/devcontainer-autostart.json",
+    });
+    vi.mocked(devcontainer.probeContainer).mockReturnValue(true);
+    vi.mocked(devcontainer.findContainerIdByLabel).mockReturnValue(undefined);
+    vi.mocked(devcontainer.readStartupOutcome).mockReturnValue({ outcome: null });
+
+    const p = createMockPi();
+    const { default: register } = await import("../src/index.js");
+    register(p as any);
+    await p._emit("session_start", {}, makeMockCtx());
+
+    expect((session.state as any).devcontainer.containerId).toBeUndefined();
+  });
+
+  it("observes background startup and transitions to ready", async () => {
+    vi.useFakeTimers();
+    try {
+      const session = await import("../src/session.js");
+      const devcontainer = await import("../src/devcontainer.js");
+      vi.mocked(devcontainer.readDevcontainerAutostart).mockReturnValue({
+        status: "active",
+        path: "/project/.devcontainer/devcontainer-autostart.json",
+      });
+      vi.mocked(devcontainer.readStartupOutcome).mockReturnValue({ outcome: null });
+
+      const p = createMockPi();
+      const { default: register } = await import("../src/index.js");
+      register(p as any);
+      const ctx = makeMockCtx();
+      await p._emit("session_start", {}, ctx);
+      expect((session.state as any).devcontainer).toMatchObject({ starting: true });
+
+      vi.mocked(devcontainer.readStartupOutcome).mockReturnValue({
+        outcome: "success",
+        containerId: "abcdef1234567890",
+        remoteWorkspaceFolder: "/project",
+      });
+      await vi.advanceTimersByTimeAsync(500);
+
+      expect((session.state as any).devcontainer).toMatchObject({
+        enabled: true,
+        starting: false,
+        containerId: "abcdef1234567890",
+      });
+      expect(ctx.ui.notify).toHaveBeenCalledWith(expect.stringMatching(/Devcontainer ready/i), "info");
+      expect(devcontainer.releaseContainerStartup).toHaveBeenCalledWith("/project");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("disables targeting when background startup reports an error", async () => {
+    vi.useFakeTimers();
+    try {
+      const session = await import("../src/session.js");
+      const devcontainer = await import("../src/devcontainer.js");
+      vi.mocked(devcontainer.readDevcontainerAutostart).mockReturnValue({
+        status: "active",
+        path: "/project/.devcontainer/devcontainer-autostart.json",
+      });
+      vi.mocked(devcontainer.readStartupOutcome).mockReturnValue({ outcome: null });
+
+      const p = createMockPi();
+      const { default: register } = await import("../src/index.js");
+      register(p as any);
+      const ctx = makeMockCtx();
+      await p._emit("session_start", {}, ctx);
+
+      vi.mocked(devcontainer.readStartupOutcome).mockReturnValue({
+        outcome: "error",
+        message: "build failed",
+      });
+      await vi.advanceTimersByTimeAsync(500);
+
+      expect((session.state as any).devcontainer).toMatchObject({ enabled: false, starting: false });
+      expect(devcontainer.releaseContainerStartup).toHaveBeenCalledWith("/project");
+      expect(ctx.ui.notify).toHaveBeenCalledWith(expect.stringMatching(/build failed.*logs/i), "warning");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
 
 describe("restored devcontainer reconciliation", () => {
   it("retargets a differently rooted restored container without stopping the old root", async () => {

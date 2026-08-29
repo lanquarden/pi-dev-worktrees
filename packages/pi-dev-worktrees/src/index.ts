@@ -55,6 +55,10 @@ import {
   readStartupOutcome,
   findContainerIdByLabel,
   isComposeDevcontainerConfig,
+  readDevcontainerAutostart,
+  readDevcontainerConfigFile,
+  claimContainerStartup,
+  releaseContainerStartup,
 } from "./devcontainer.js";
 import {
   emitWorkspaceCreated,
@@ -83,7 +87,8 @@ let devcontainerRoot = "";
 let worktreesEnabled = true;
 let devcontainersEnabled = true;
 
-
+const STARTUP_WATCH_INTERVAL_MS = 500;
+let startupWatchToken = 0;
 
 // Per-repo config resolved at session_start
 let resolvedWorktreeRoot: string = ".pi/worktrees";
@@ -259,6 +264,102 @@ function transitionContainerToReady(
   }
 }
 
+function watchContainerStartup(
+  pi: ExtensionAPI,
+  ctx: Pick<ExtensionContext, "ui" | "hasUI">,
+  workspace: string,
+): void {
+  const token = ++startupWatchToken;
+
+  const poll = (): void => {
+    const current = state.devcontainer;
+    if (
+      token !== startupWatchToken ||
+      devcontainerRoot !== workspace ||
+      !current?.enabled ||
+      !current.starting ||
+      current.workspace !== workspace
+    ) return;
+
+    const outcome = readStartupOutcome(workspace);
+    if (outcome.outcome === "success") {
+      releaseContainerStartup(workspace);
+      transitionContainerToReady(pi, ctx);
+      invalidateDashboardUi(pi);
+      return;
+    }
+
+    if (outcome.outcome === "error") {
+      releaseContainerStartup(workspace);
+      current.enabled = false;
+      current.starting = false;
+      saveState(pi, state);
+      emitStateUpdate(pi, state);
+      refreshStatus(ctx);
+      invalidateDashboardUi(pi);
+      if (ctx.hasUI !== false) {
+        const reason = outcome.message ? ` ${outcome.message}` : "";
+        ctx.ui.notify(
+          `Devcontainer startup failed — targeting disabled.${reason} Run /devcontainer logs for details.`,
+          "warning",
+        );
+      }
+      return;
+    }
+
+    const timer = setTimeout(poll, STARTUP_WATCH_INTERVAL_MS);
+    timer.unref?.();
+  };
+
+  const timer = setTimeout(poll, STARTUP_WATCH_INTERVAL_MS);
+  timer.unref?.();
+}
+
+function autostartDevcontainer(
+  pi: ExtensionAPI,
+  ctx: Pick<ExtensionContext, "ui" | "hasUI">,
+): void {
+  if (!devcontainerRoot) return;
+
+  const autostart = readDevcontainerAutostart(devcontainerRoot);
+  if (autostart.status === "missing" || autostart.status === "inactive") return;
+  if (autostart.status === "invalid") {
+    if (ctx.hasUI !== false) {
+      ctx.ui.notify(
+        `Invalid devcontainer autostart file at ${autostart.path}: ${autostart.error}`,
+        "warning",
+      );
+    }
+    return;
+  }
+
+  const configPath = findDevcontainerConfig(devcontainerRoot);
+  if (!configPath) {
+    if (ctx.hasUI !== false) {
+      ctx.ui.notify(
+        "Devcontainer autostart is enabled, but no .devcontainer/devcontainer.json or .devcontainer.json was found.",
+        "warning",
+      );
+    }
+    return;
+  }
+
+  const parsedConfig = readDevcontainerConfigFile(configPath);
+  if (!parsedConfig.ok) {
+    if (ctx.hasUI !== false) {
+      ctx.ui.notify(
+        `Invalid devcontainer config at ${configPath}: ${parsedConfig.error}`,
+        "warning",
+      );
+    }
+    return;
+  }
+
+  const result = devcontainerOn(pi, ctx);
+  refreshStatus(ctx);
+  if (ctx.hasUI !== false) ctx.ui.notify(result.message, result.ok ? "info" : "warning");
+}
+
 function devcontainerStatus(): ActionResult {
   if (!devcontainersEnabled) return disabledDevcontainerResult();
   if (!devcontainerRoot) return { ok: false, message: "No devcontainer workspace is available" };
@@ -273,6 +374,7 @@ function devcontainerStatus(): ActionResult {
 function devcontainerOff(pi: ExtensionAPI): ActionResult {
   if (!devcontainersEnabled) return disabledDevcontainerResult();
   if (!devcontainerRoot) return { ok: false, message: "No devcontainer workspace is available" };
+  startupWatchToken++;
   const workspace = state.devcontainer?.workspace ?? devcontainerRoot;
   if (state.devcontainer) {
     state.devcontainer.enabled = false;
@@ -296,7 +398,48 @@ function ensureDevcontainerCli(): ActionResult | null {
   }
 }
 
-function devcontainerRebuild(pi: ExtensionAPI): ActionResult {
+function markContainerStarting(
+  pi: ExtensionAPI,
+  ctx: Pick<ExtensionContext, "ui" | "hasUI">,
+): void {
+  state.devcontainer = {
+    enabled: true,
+    workspace: devcontainerRoot,
+    starting: true,
+    startedAt: Date.now(),
+  };
+  saveState(pi, state);
+  emitDevcontainerStarting(pi, devcontainerRoot, sessionCwd);
+  emitStateUpdate(pi, state);
+  watchContainerStartup(pi, ctx, devcontainerRoot);
+}
+
+function reuseRunningContainer(pi: ExtensionAPI): ActionResult {
+  const previous = state.devcontainer;
+  const sameWorkspace = previous?.workspace === devcontainerRoot;
+  const { containerId: logId, remoteWorkspaceFolder } = readStartupOutcome(devcontainerRoot);
+  const resolvedId = logId
+    ?? findContainerIdByLabel(devcontainerRoot)
+    ?? (sameWorkspace ? previous?.containerId : undefined);
+  state.devcontainer = {
+    enabled: true,
+    workspace: devcontainerRoot,
+    starting: false,
+    remoteWorkspaceFolder: remoteWorkspaceFolder
+      ?? (sameWorkspace ? previous?.remoteWorkspaceFolder : undefined),
+    containerId: resolvedId,
+  };
+  saveState(pi, state);
+  emitDevcontainerReady(pi, devcontainerRoot, sessionCwd);
+  emitStateUpdate(pi, state);
+  const idMsg = resolvedId ? ` (container ${resolvedId.slice(0, 12)})` : " (id unknown)";
+  return { ok: true, message: `Devcontainer targeting on — reusing running container${idMsg}` };
+}
+
+function devcontainerRebuild(
+  pi: ExtensionAPI,
+  ctx: Pick<ExtensionContext, "ui" | "hasUI">,
+): ActionResult {
   if (!devcontainersEnabled) return disabledDevcontainerResult();
   if (!devcontainerRoot) return { ok: false, message: "No devcontainer workspace is available" };
   const cliError = ensureDevcontainerCli();
@@ -304,60 +447,53 @@ function devcontainerRebuild(pi: ExtensionAPI): ActionResult {
   const configPath = findDevcontainerConfig(devcontainerRoot);
   if (!configPath) return { ok: false, message: "No .devcontainer/devcontainer.json or .devcontainer.json found at the devcontainer workspace root." };
   try {
+    if (!claimContainerStartup(devcontainerRoot, gitRoot || undefined)) {
+      return { ok: false, message: "A devcontainer startup is already in progress for this workspace" };
+    }
     generateOverrideJson(devcontainerRoot, configPath, true, gitRoot || undefined);
     stopContainer(devcontainerRoot);
     clearStartupLog(devcontainerRoot);
     startContainer(devcontainerRoot, true, true, gitRoot || undefined);
   } catch (err) {
+    releaseContainerStartup(devcontainerRoot);
     return { ok: false, message: `Failed to start container: ${String(err)}` };
   }
-  state.devcontainer = { enabled: true, workspace: devcontainerRoot, starting: true, startedAt: Date.now() };
-  saveState(pi, state);
-  emitDevcontainerStarting(pi, devcontainerRoot, sessionCwd);
-  emitStateUpdate(pi, state);
+  markContainerStarting(pi, ctx);
   return { ok: true, message: "Devcontainer rebuild started — full image rebuild in progress (this takes longer than a normal start)" };
 }
 
-function devcontainerOn(pi: ExtensionAPI): ActionResult {
+function devcontainerOn(
+  pi: ExtensionAPI,
+  ctx: Pick<ExtensionContext, "ui" | "hasUI">,
+): ActionResult {
   if (!devcontainersEnabled) return disabledDevcontainerResult();
   if (!devcontainerRoot) return { ok: false, message: "No devcontainer workspace is available" };
   const cliError = ensureDevcontainerCli();
   if (cliError) return cliError;
   const configPath = findDevcontainerConfig(devcontainerRoot);
   if (!configPath) return { ok: false, message: "No .devcontainer/devcontainer.json or .devcontainer.json found at the devcontainer workspace root." };
+
   try {
+    if (!claimContainerStartup(devcontainerRoot, gitRoot || undefined)) {
+      markContainerStarting(pi, ctx);
+      return { ok: true, message: "Container startup already in progress… waiting for it to finish" };
+    }
     generateOverrideJson(devcontainerRoot, configPath, true, gitRoot || undefined);
-  } catch (err) {
-    return { ok: false, message: `Failed to generate devcontainer override: ${String(err)}` };
-  }
-  if (probeContainer(devcontainerRoot)) {
-    const { containerId: logId, remoteWorkspaceFolder } = readStartupOutcome(devcontainerRoot);
-    const resolvedId = logId ?? findContainerIdByLabel(devcontainerRoot) ?? state.devcontainer?.containerId;
-    state.devcontainer = {
-      enabled: true,
-      workspace: devcontainerRoot,
-      starting: false,
-      remoteWorkspaceFolder: remoteWorkspaceFolder ?? state.devcontainer?.remoteWorkspaceFolder,
-      containerId: resolvedId,
-    };
-    saveState(pi, state);
-    emitDevcontainerReady(pi, devcontainerRoot, sessionCwd);
-    emitStateUpdate(pi, state);
-    const idMsg = resolvedId ? ` (container ${resolvedId.slice(0, 12)})` : " (id unknown)";
-    return { ok: true, message: `Devcontainer targeting on — reusing running container${idMsg}` };
-  }
-  stopContainer(devcontainerRoot);
-  clearStartupLog(devcontainerRoot);
-  try {
+    // Another process can finish between our lock attempt and this probe.
+    if (probeContainer(devcontainerRoot)) {
+      releaseContainerStartup(devcontainerRoot);
+      return reuseRunningContainer(pi);
+    }
+    stopContainer(devcontainerRoot);
+    clearStartupLog(devcontainerRoot);
     startContainer(devcontainerRoot, true, false, gitRoot || undefined);
   } catch (err) {
+    releaseContainerStartup(devcontainerRoot);
     return { ok: false, message: `Failed to start container: ${String(err)}` };
   }
-  state.devcontainer = { enabled: true, workspace: devcontainerRoot, starting: true, startedAt: Date.now() };
-  saveState(pi, state);
-  emitDevcontainerStarting(pi, devcontainerRoot, sessionCwd);
-  emitStateUpdate(pi, state);
-  return { ok: true, message: "Container starting… bash commands will queue until it's ready" };
+
+  markContainerStarting(pi, ctx);
+  return { ok: true, message: "Container starting… bash commands will fail until it's ready" };
 }
 
 function doDevcontainerStop(pi: ExtensionAPI): ActionResult {
@@ -365,6 +501,8 @@ function doDevcontainerStop(pi: ExtensionAPI): ActionResult {
   if (!devcontainerRoot) return { ok: false, message: "No devcontainer workspace is available" };
   const { stopped, containerId, stoppedAllByLabel } = stopContainer(devcontainerRoot);
   if (!stopped) return { ok: false, message: `Failed to stop devcontainer${containerId ? `: ${containerId.slice(0, 12)}` : ""}` };
+  startupWatchToken++;
+  releaseContainerStartup(devcontainerRoot);
   clearStartupLog(devcontainerRoot);
   const workspace = state.devcontainer?.workspace ?? devcontainerRoot;
   if (state.devcontainer) {
@@ -403,7 +541,10 @@ function reconcileRestoredDevcontainer(
   );
 
   if (!differentWorkspace && !mismatchedMount) {
-    if (restored.starting) return;
+    if (restored.starting) {
+      watchContainerStartup(pi, ctx, devcontainerRoot);
+      return;
+    }
     if (probeContainer(devcontainerRoot)) {
       transitionContainerToReady(pi, ctx);
       return;
@@ -451,6 +592,7 @@ function reconcileRestoredDevcontainer(
     startContainer(devcontainerRoot, replaceCurrentRoot, false, gitRoot || undefined);
     emitDevcontainerStarting(pi, devcontainerRoot, sessionCwd);
     emitStateUpdate(pi, state);
+    watchContainerStartup(pi, ctx, devcontainerRoot);
   } catch (err) {
     state.devcontainer = undefined;
     saveState(pi, state);
@@ -744,6 +886,7 @@ export default function (pi: ExtensionAPI) {
 
   // ── session_start ──────────────────────────
   pi.on("session_start", async (_event, ctx) => {
+    startupWatchToken++;
     sessionCwd = ctx.cwd;
     const pluginConfig = loadPluginConfig();
     worktreesEnabled = areWorktreesEnabled(pluginConfig);
@@ -800,7 +943,10 @@ export default function (pi: ExtensionAPI) {
     const rendererInstalled = registerNativeBashRenderer(pi, sessionCwd, ctx);
     if (ctx.mode !== "tui" || rendererInstalled)
       detectRtkConflicts(pi, ctx, { rtkLoadOrderMode: rtkLoadOrderAdvisoryMode(pluginConfig) });
-    if (devcontainersEnabled) reconcileRestoredDevcontainer(pi, ctx);
+    if (devcontainersEnabled) {
+      if (state.devcontainer?.enabled) reconcileRestoredDevcontainer(pi, ctx);
+      else autostartDevcontainer(pi, ctx);
+    }
     invalidateDashboardUi(pi);
   });
 
@@ -1067,13 +1213,13 @@ export default function (pi: ExtensionAPI) {
       let result: ActionResult;
 
       switch (action) {
-        case "on":      result = devcontainerOn(pi); break;
+        case "on":      result = devcontainerOn(pi, ctx); break;
         case "off":     result = devcontainerOff(pi); break;
         case "stop": {
           result = doDevcontainerStop(pi);
           break;
         }
-        case "rebuild": result = devcontainerRebuild(pi); break;
+        case "rebuild": result = devcontainerRebuild(pi, ctx); break;
         case "logs": {
           if (!devcontainerRoot) {
             result = { ok: false, message: "No devcontainer workspace is available" };
@@ -1230,13 +1376,13 @@ export default function (pi: ExtensionAPI) {
         return;
       }
       if (arg === "rebuild") {
-        const r = devcontainerRebuild(pi);
+        const r = devcontainerRebuild(pi, ctx);
         ctx.ui.setStatus("pi-dev-worktrees", buildStatusString(state));
         ctx.ui.notify(r.message, r.ok ? "info" : "warning");
         return;
       }
       if (arg === "on") {
-        const r = devcontainerOn(pi);
+        const r = devcontainerOn(pi, ctx);
         ctx.ui.setStatus("pi-dev-worktrees", buildStatusString(state));
         ctx.ui.notify(r.message, r.ok ? "info" : "warning");
         return;
