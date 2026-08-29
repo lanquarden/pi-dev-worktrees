@@ -3,16 +3,47 @@
  */
 
 import { execSync, spawn } from "node:child_process";
-import { existsSync, writeFileSync, readFileSync, openSync, closeSync, mkdirSync } from "node:fs";
+import { existsSync, writeFileSync, readFileSync, openSync, closeSync, mkdirSync, rmSync, statSync } from "node:fs";
 import { join } from "node:path";
+import { parse as parseJsonc, printParseErrorCode, type ParseError } from "jsonc-parser";
 import { excludeGeneratedArtifact } from "./generated-artifacts.js";
 
-/** Fields we always inject into the override to ensure transparent path mounting. */
+/**
+ * Fields we inject into the override for image/Dockerfile-based configs to
+ * ensure transparent path mounting (container path == host path).
+ *
+ * NOT applied to docker-compose based configs: for those, the service's
+ * `volumes` are the only mounts (the devcontainer CLI ignores `workspaceMount`),
+ * while `workspaceFolder` names the CONTAINER-side working directory used by
+ * lifecycle commands. Injecting the host path there makes postCreateCommand
+ * chdir to a path that does not exist in the container (issue #20).
+ */
 const WORKSPACE_OVERRIDES = {
   workspaceMount:
     "source=${localWorkspaceFolder},target=${localWorkspaceFolder},type=bind",
   workspaceFolder: "${localWorkspaceFolder}",
 } as const;
+
+/** True when a parsed devcontainer config is Docker Compose based. */
+export function isComposeConfig(config: Record<string, unknown>): boolean {
+  const f = config.dockerComposeFile;
+  return typeof f === "string" || Array.isArray(f);
+}
+
+/**
+ * True when the devcontainer config discoverable at projectRoot is Docker
+ * Compose based. Compose containers legitimately mount the workspace at a
+ * path different from the host (the user's compose file decides), so a
+ * `remoteWorkspaceFolder` that differs from the host path is expected there —
+ * it is not a mismatched mount the way it is for non-compose containers
+ * whose override enforces a transparent mount.
+ */
+export function isComposeDevcontainerConfig(projectRoot: string): boolean {
+  const configPath = findDevcontainerConfig(projectRoot);
+  if (!configPath) return false;
+  const result = readDevcontainerConfigFile(configPath);
+  return result.ok ? isComposeConfig(result.config) : false;
+}
 
 /**
  * Find a devcontainer config at the project root.
@@ -31,6 +62,66 @@ export function findDevcontainerConfig(projectRoot: string): string | null {
   return null;
 }
 
+export type DevcontainerAutostartResult =
+  | { status: "missing" }
+  | { status: "active"; path: string }
+  | { status: "inactive"; path: string }
+  | { status: "invalid"; path: string; error: string };
+
+/**
+ * Read the first project autostart file. The .devcontainer location has
+ * precedence; an invalid or inactive preferred file does not fall through to
+ * the root-level fallback.
+ */
+export function readDevcontainerAutostart(projectRoot: string): DevcontainerAutostartResult {
+  const candidates = [
+    join(projectRoot, ".devcontainer", "devcontainer-autostart.json"),
+    join(projectRoot, "devcontainer-autostart.json"),
+  ];
+  const configPath = candidates.find((candidate) => existsSync(candidate));
+  if (!configPath) return { status: "missing" };
+
+  try {
+    const parsed: unknown = JSON.parse(readFileSync(configPath, "utf8"));
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+      return { status: "invalid", path: configPath, error: "expected a JSON object" };
+    }
+    return (parsed as Record<string, unknown>).autoStart === true
+      ? { status: "active", path: configPath }
+      : { status: "inactive", path: configPath };
+  } catch (err) {
+    return { status: "invalid", path: configPath, error: String(err) };
+  }
+}
+
+export type DevcontainerConfigReadResult =
+  | { ok: true; config: Record<string, unknown> }
+  | { ok: false; error: string };
+
+/** Read a devcontainer JSONC file and require a top-level object. */
+export function readDevcontainerConfigFile(configPath: string): DevcontainerConfigReadResult {
+  try {
+    const errors: ParseError[] = [];
+    const parsed: unknown = parseJsonc(readFileSync(configPath, "utf8"), errors, {
+      allowTrailingComma: true,
+      disallowComments: false,
+    });
+    if (errors.length > 0) {
+      const first = errors[0];
+      return {
+        ok: false,
+        error: `${printParseErrorCode(first.error)} at offset ${first.offset}`,
+      };
+    }
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+      return { ok: false, error: "expected a JSON object" };
+    }
+    return { ok: true, config: parsed as Record<string, unknown> };
+  } catch (err) {
+    return { ok: false, error: String(err) };
+  }
+}
+
 /**
  * Generate .pi/devcontainer.override.json if not already present.
  *
@@ -40,22 +131,46 @@ export function findDevcontainerConfig(projectRoot: string): string | null {
  *   1. Reading the base devcontainer.json from the project.
  *   2. Stripping JSON comments (// and /* ... *\/) so JSON.parse succeeds.
  *   3. Overlaying our workspace-mount fields so paths inside the container
- *      match the host exactly (transparent mount).
+ *      match the host exactly (transparent mount) — for image/Dockerfile
+ *      configs only. Compose-based configs are copied verbatim: their mounts
+ *      are owned by the service's `volumes`, and their declared
+ *      `workspaceFolder` is the container-side working directory that
+ *      lifecycle commands run in (issue #20).
  *   4. Writing the merged result as the override file.
  *
- * If the file already exists it is left untouched — the user may have
- * customised it. The generated path is recorded in Git's clone-local exclude.
+ * If the file already exists and does not look generated by this extension
+ * (old 2-field stub, or a pre-fix compose override carrying the injected
+ * workspace pair) it is left untouched — the user may have customised it.
+ * The generated path is recorded in Git's clone-local exclude.
  */
 export function generateOverrideJson(projectRoot: string, configPath?: string, force = false, gitRoot?: string): void {
   const overridePath = join(projectRoot, ".pi", "devcontainer.override.json");
   mkdirSync(join(projectRoot, ".pi"), { recursive: true });
   excludeGeneratedArtifact(gitRoot, overridePath);
 
-  // If the file already exists, check whether it looks like the old 2-field
-  // stub (only workspaceMount + workspaceFolder). If so, it was generated by
-  // an older version of pi-dev-worktrees that used --override-config as a merge
-  // target; now we know it REPLACES the base config, so the override must be
-  // a complete, valid devcontainer config. Delete the stub so it is rebuilt.
+  // Find base config if not supplied (parsed first — the stale-override
+  // detection below needs to know whether the base is compose-based)
+  const baseConfigPath = configPath ?? findDevcontainerConfig(projectRoot);
+  let base: Record<string, unknown> = {};
+
+  if (baseConfigPath && existsSync(baseConfigPath)) {
+    const result = readDevcontainerConfigFile(baseConfigPath);
+    if (result.ok) {
+      base = result.config;
+    }
+    // If parsing fails, fall back to workspace-overrides only. The container
+    // startup will likely fail too, but the log will say why.
+  }
+
+  // If the file already exists, check whether it looks generated by this
+  // extension and therefore possibly stale:
+  //   (a) old 2-field stub (only workspaceMount + workspaceFolder) — emitted
+  //       by a version that used --override-config as a merge target; now we
+  //       know it REPLACES the base config, so the override must be a
+  //       complete, valid devcontainer config.
+  //   (b) pre-fix compose overrides — base fields plus the transparent-mount
+  //       pair, which is invalid for compose (issue #20).
+  // Either is rebuilt from the current base config.
   // When force=true (explicit /devcontainer on), always regenerate.
   if (existsSync(overridePath) && !force) {
     try {
@@ -65,31 +180,22 @@ export function generateOverrideJson(projectRoot: string, configPath?: string, f
         keys.length === 2 &&
         keys.includes("workspaceMount") &&
         keys.includes("workspaceFolder");
-      if (!isOldStub) return; // user-customised — leave it alone
+      const isBrokenComposeOverride =
+        isComposeConfig(base) &&
+        existing.workspaceMount === WORKSPACE_OVERRIDES.workspaceMount &&
+        existing.workspaceFolder === WORKSPACE_OVERRIDES.workspaceFolder;
+      if (!isOldStub && !isBrokenComposeOverride) return; // user-customised — leave it alone
       // else: fall through to regenerate
     } catch {
       return; // can't parse — leave it alone
     }
   }
 
-  // Find base config if not supplied
-  const baseConfigPath = configPath ?? findDevcontainerConfig(projectRoot);
-  let base: Record<string, unknown> = {};
-
-  if (baseConfigPath && existsSync(baseConfigPath)) {
-    try {
-      const raw = readFileSync(baseConfigPath, "utf8");
-      // Strip single-line and multi-line comments so JSON.parse succeeds
-      // (devcontainer.json commonly includes comments)
-      const stripped = stripJsonComments(raw);
-      base = JSON.parse(stripped) as Record<string, unknown>;
-    } catch {
-      // If parsing fails, fall back to workspace-overrides only.
-      // The container startup will likely fail too, but the log will say why.
-    }
-  }
-
-  const merged = { ...base, ...WORKSPACE_OVERRIDES };
+  // Compose-based configs keep the user's config verbatim (no workspace
+  // overrides) — see WORKSPACE_OVERRIDES and issue #20.
+  const merged = isComposeConfig(base)
+    ? { ...base }
+    : { ...base, ...WORKSPACE_OVERRIDES };
 
   // If base devcontainer used the old "build.dockerfile" key, normalize to top-level dockerFile for CLI compatibility
   if ((merged as any).build && (merged as any).build.dockerfile && !(merged as any).dockerFile) {
@@ -191,6 +297,50 @@ export function readStartupOutcome(projectRoot: string): {
   } catch {
     return { outcome: null };
   }
+}
+
+const START_LOCK_STALE_MS = 30 * 60 * 1000;
+
+/** Path of the cross-process lock for one devcontainer root. */
+export function containerStartLockPath(projectRoot: string): string {
+  return join(projectRoot, ".pi", "devcontainer-start.lock");
+}
+
+/**
+ * Atomically claim startup ownership for a devcontainer root. A stale lock is
+ * removed after 30 minutes so an interrupted extension process cannot block
+ * future starts forever.
+ */
+export function claimContainerStartup(projectRoot: string, gitRoot?: string): boolean {
+  const piDir = join(projectRoot, ".pi");
+  const lockPath = containerStartLockPath(projectRoot);
+  mkdirSync(piDir, { recursive: true });
+  excludeGeneratedArtifact(gitRoot, lockPath, true);
+
+  const claim = (): boolean => {
+    try {
+      mkdirSync(lockPath);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
+  if (claim()) return true;
+  try {
+    if (Date.now() - statSync(lockPath).mtimeMs < START_LOCK_STALE_MS) return false;
+    rmSync(lockPath, { recursive: true, force: true });
+  } catch {
+    return false;
+  }
+  return claim();
+}
+
+/** Release the cross-process startup lock after a terminal outcome. */
+export function releaseContainerStartup(projectRoot: string): void {
+  try {
+    rmSync(containerStartLockPath(projectRoot), { recursive: true, force: true });
+  } catch { /* best-effort */ }
 }
 
 /** Path where `devcontainer up` stdout/stderr is captured. */

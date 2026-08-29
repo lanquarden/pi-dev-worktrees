@@ -8,8 +8,8 @@
 import { describe, it, expect, beforeAll, afterAll } from "vitest";
 import { execSync } from "node:child_process";
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, existsSync } from "node:fs";
-import { join } from "node:path";
-import { tmpdir } from "node:os";
+import { join, basename } from "node:path";
+import { tmpdir, homedir } from "node:os";
 
 import {
   generateOverrideJson,
@@ -25,7 +25,7 @@ const skip = process.env.SKIP_INTEGRATION === "1" || !dockerOk() || !devcontaine
 
 function shq(s: string): string { return `'${s.replace(/'/g, "'\\''")}'`; }
 
-function up(workspace: string, overridePath: string, extra: string[] = []): { outcome: string; containerId?: string } {
+function up(workspace: string, overridePath: string, extra: string[] = []): { outcome: string; containerId?: string; remoteWorkspaceFolder?: string } {
   const cmd = [
     "devcontainer", "up",
     "--workspace-folder", workspace,
@@ -37,7 +37,7 @@ function up(workspace: string, overridePath: string, extra: string[] = []): { ou
   for (let i = lines.length - 1; i >= 0; i--) {
     const line = lines[i].trim();
     if (line.startsWith("{")) {
-      try { return JSON.parse(line) as { outcome: string; containerId?: string }; } catch {}
+      try { return JSON.parse(line) as { outcome: string; containerId?: string; remoteWorkspaceFolder?: string }; } catch {}
     }
   }
   throw new Error("devcontainer up did not print outcome JSON");
@@ -48,9 +48,76 @@ function execById(containerId: string, cmd: string): string {
   return out.trim();
 }
 
-// Use a separately created temp working copy for each suite to avoid collisions
+// Use a separately created temp working copy for each suite to avoid collisions.
+//
+// The docker daemon may run on a host that cannot see this process's /tmp
+// (e.g. when the tests execute inside a devcontainer with the host socket
+// mounted). fixtureRoot() probes candidate roots with a trivial bind mount and
+// returns the first one the daemon can actually see. Set PI_WT_DC_FIXTURE_DIR
+// to force a location.
+let fixtureRootDir: string | null = null;
+
+type ProbeResult = "visible" | "invisible" | "inconclusive";
+
+/**
+ * Ask the daemon whether it can bind-mount `dir` from this machine.
+ * "invisible" means a definitive bind-mount rejection; "inconclusive" covers
+ * transient daemon errors (busy, timeout, image pull still running), which
+ * the caller retries.
+ */
+function probeDir(dir: string): ProbeResult {
+  const probe = join(dir, `.probe-${process.pid}-${Date.now()}`);
+  mkdirSync(probe);
+  try {
+    execSync(
+      `docker run --rm --mount source=${shq(probe)},target=/probe,type=bind alpine:3.19 true`,
+      { stdio: "pipe", timeout: 180_000 },
+    );
+    return "visible";
+  } catch (err) {
+    const detail = String((err as { stderr?: string })?.stderr ?? "") + "\n" + String(err);
+    if (detail.includes("bind source path does not exist") || detail.includes("invalid mount config")) {
+      return "invisible";
+    }
+    return "inconclusive";
+  } finally {
+    rmSync(probe, { recursive: true, force: true });
+  }
+}
+
+function fixtureRoot(): string {
+  if (process.env.PI_WT_DC_FIXTURE_DIR) return process.env.PI_WT_DC_FIXTURE_DIR;
+  if (!dockerOk()) return tmpdir(); // suite will be skipped anyway
+  if (fixtureRootDir) return fixtureRootDir;
+  // Candidate 1: the process temp dir (normal dev machines and CI).
+  // Candidate 2: $HOME/.pi (devcontainers that share the daemon's $HOME).
+  // Candidate 3: repo-relative (sandboxes where only the repo checkout is
+  // visible to the daemon, e.g. dind) — resolved from this file's location.
+  const candidates = [
+    tmpdir(),
+    join(homedir(), ".pi", "dc-fixtures"),
+    join(new URL("..", import.meta.url).pathname, ".pi", "dc-fixtures"),
+  ];
+  let tentative: string | null = null;
+  for (const c of candidates) {
+    mkdirSync(c, { recursive: true });
+    let result: ProbeResult = "inconclusive";
+    for (let attempt = 0; attempt < 3; attempt++) {
+      result = probeDir(c);
+      if (result !== "inconclusive") break;
+      try { execSync("sleep 2", { stdio: "ignore" }); } catch { /* ignore */ }
+    }
+    if (result === "visible") { fixtureRootDir = c; return c; }
+    if (result === "inconclusive" && !tentative) tentative = c;
+  }
+  // No candidate was definitively visible — keep the first one probed so
+  // failures carry the usual, diagnosable bind-mount error.
+  fixtureRootDir = tentative ?? tmpdir();
+  return fixtureRootDir;
+}
+
 function makeScratch(): string {
-  const dir = mkdtempSync(join(tmpdir(), "pi-wt-dc-fixture-"));
+  const dir = mkdtempSync(join(fixtureRoot(), "pi-wt-dc-fixture-"));
   mkdirSync(join(dir, ".pi"));
   return dir;
 }
@@ -147,5 +214,68 @@ describe.skipIf(skip)("devcontainer CLI fixture: --build-no-cache forces rebuild
 
     marker = execById(containerId!, "cat /marker || true");
     expect(marker).toContain("changed-");
+  });
+});
+
+// ── compose fixture (issue #20) ─────────────────────────────────────────────
+
+// Reproduces issue #20: a compose service that mounts the workspace at a
+// path different from the host. The generated override must preserve the
+// declared workspaceFolder (the container-side CWD for lifecycle commands)
+// instead of injecting the host path, which made postCreateCommand fail with
+// "chdir to cwd (...host path...) failed: no such file or directory".
+describe.skipIf(skip)("devcontainer CLI fixture: compose", () => {
+  const ws = makeScratch();
+  const base = basename(ws);
+  mkdirSync(join(ws, ".devcontainer"));
+  writeFileSync(
+    join(ws, ".devcontainer", "devcontainer.json"),
+    JSON.stringify({
+      name: "fixture-compose",
+      dockerComposeFile: "docker-compose.yml",
+      service: "devcontainer",
+      workspaceFolder: `/workspaces/${base}`,
+      postCreateCommand: "pwd > .pi/postcreate-cwd.txt",
+    }, null, 2),
+  );
+  writeFileSync(
+    join(ws, ".devcontainer", "docker-compose.yml"),
+    [
+      "services:",
+      "  devcontainer:",
+      "    image: alpine:3.19",
+      "    volumes:",
+      `      - ..:/workspaces/${base}:cached`,
+      "    command: sleep infinity",
+      "",
+    ].join("\n"),
+  );
+  let containerId: string | undefined;
+
+  afterAll(() => { if (containerId) { try { execSync(`docker stop ${shq(containerId)}`); } catch {} } rmSync(ws, { recursive: true, force: true }); });
+
+  it("keeps the declared workspaceFolder and runs lifecycle commands from the container path", () => {
+    generateOverrideJson(ws);
+    const override = join(ws, ".pi", "devcontainer.override.json");
+    const parsed = JSON.parse(readFileSync(override, "utf8"));
+    expect(parsed.dockerComposeFile).toBe("docker-compose.yml");
+    expect(parsed.workspaceFolder).toBe(`/workspaces/${base}`);
+    expect(parsed).not.toHaveProperty("workspaceMount");
+
+    const res = up(ws, override, ["--remove-existing-container"]);
+    expect(res.outcome).toBe("success");
+    expect(res.containerId).toBeTruthy();
+    expect(res.remoteWorkspaceFolder).toBe(`/workspaces/${base}`);
+    containerId = res.containerId;
+
+    // postCreateCommand must have run with the container-side workspace as CWD
+    // (the file is addressed by its container path — for compose that differs
+    // from the host path).
+    expect(execById(containerId!, `cat /workspaces/${base}/.pi/postcreate-cwd.txt`)).toBe(`/workspaces/${base}`);
+    // The extension wraps routed commands in `cd <remoteWorkspaceFolder> && cmd`
+    // (see bash-intercept.ts); verify that target — the container-side
+    // workspace — exists. (Bare `devcontainer exec` uses the container home
+    // directory as its CWD, so it is not asserted here.)
+    expect(execById(containerId!, `cd /workspaces/${base} && pwd`)).toBe(`/workspaces/${base}`);
   });
 });

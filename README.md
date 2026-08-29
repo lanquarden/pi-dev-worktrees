@@ -120,7 +120,17 @@ Devcontainers remain independently available, including in non-Git directories. 
 
 #### Devcontainer
 
-On `/devcontainer on`, the extension:
+Devcontainer autostart is opt-in. Add `.devcontainer/devcontainer-autostart.json` with this content:
+
+```json
+{
+  "autoStart": true
+}
+```
+
+The extension also supports `devcontainer-autostart.json` at the devcontainer root. The `.devcontainer` file takes precedence when both files exist. Autostart uses the Git root in managed-worktree mode and the exact session cwd in external mode. It does not search parent directories. The global `devcontainer.enabled: false` setting overrides project autostart.
+
+On `/devcontainer on` or project autostart, the extension:
 1. Generates `.pi/devcontainer.override.json` that mounts the devcontainer workspace at the same absolute path inside the container
 2. Probes for an existing running container; if found, **reuses it** instead of restarting (container ID resolved from the startup log or Docker label)
 3. If no container responds, spawns `devcontainer up` in the background
@@ -129,7 +139,7 @@ On `/devcontainer on`, the extension:
 Generated `.wtp.yml`, devcontainer override/log files, and in-repository managed-worktree roots are added idempotently to Git's clone-local exclude file resolved by `git rev-parse --git-path info/exclude`. The extension never modifies `.gitignore`; exclusion is best-effort in non-Git directories.
 
 Use `/devcontainer stop` to stop the container entirely (clears log, persists state, emits events).
-Use `/devcontainer off` to just disable targeting in this session *without* stopping the container — other sessions may still be using it.
+Use `/devcontainer off` to just disable targeting in this session *without* stopping the container — other sessions may still be using it. If project autostart is active, the next session runtime enables targeting again after either command. To disable autostart durably, remove both autostart files or set `"autoStart": false` in the preferred file.
 Use `/devcontainer rebuild` when the `Dockerfile` or base image has changed — it passes `--no-cache` to force a full image rebuild.
 
 #### Composition

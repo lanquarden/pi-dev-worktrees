@@ -14,6 +14,12 @@ import {
   containerLogPath,
   stripJsonComments,
   readStartupOutcome,
+  isComposeDevcontainerConfig,
+  readDevcontainerAutostart,
+  readDevcontainerConfigFile,
+  claimContainerStartup,
+  releaseContainerStartup,
+  containerStartLockPath,
 } from "../src/devcontainer.js";
 
 function makeTempDir(): string {
@@ -56,6 +62,85 @@ describe("findDevcontainerConfig", () => {
     expect(findDevcontainerConfig(dir)).toBe(
       join(dir, ".devcontainer", "devcontainer.json"),
     );
+  });
+});
+
+// ── devcontainer autostart config ───────────────────────────────────────────
+
+describe("readDevcontainerAutostart", () => {
+  let dir: string;
+  beforeEach(() => { dir = makeTempDir(); });
+  afterEach(() => rmSync(dir, { recursive: true, force: true }));
+
+  it("is inactive when neither supported file exists", () => {
+    expect(readDevcontainerAutostart(dir)).toEqual({ status: "missing" });
+  });
+
+  it("reads the root-level fallback", () => {
+    const path = join(dir, "devcontainer-autostart.json");
+    writeFileSync(path, JSON.stringify({ autoStart: true }));
+    expect(readDevcontainerAutostart(dir)).toEqual({ status: "active", path });
+  });
+
+  it("prefers the .devcontainer file and does not fall through when inactive", () => {
+    mkdirSync(join(dir, ".devcontainer"));
+    const preferred = join(dir, ".devcontainer", "devcontainer-autostart.json");
+    writeFileSync(preferred, JSON.stringify({ autoStart: false }));
+    writeFileSync(join(dir, "devcontainer-autostart.json"), JSON.stringify({ autoStart: true }));
+    expect(readDevcontainerAutostart(dir)).toEqual({ status: "inactive", path: preferred });
+  });
+
+  it("reports invalid JSON from the preferred file without falling through", () => {
+    mkdirSync(join(dir, ".devcontainer"));
+    const preferred = join(dir, ".devcontainer", "devcontainer-autostart.json");
+    writeFileSync(preferred, "{invalid");
+    writeFileSync(join(dir, "devcontainer-autostart.json"), JSON.stringify({ autoStart: true }));
+    const result = readDevcontainerAutostart(dir);
+    expect(result.status).toBe("invalid");
+    expect(result).toMatchObject({ path: preferred });
+  });
+
+  it("requires a JSON object and explicit autoStart true", () => {
+    const path = join(dir, "devcontainer-autostart.json");
+    writeFileSync(path, "[]");
+    expect(readDevcontainerAutostart(dir).status).toBe("invalid");
+    writeFileSync(path, "{}");
+    expect(readDevcontainerAutostart(dir)).toEqual({ status: "inactive", path });
+  });
+});
+
+describe("readDevcontainerConfigFile", () => {
+  let dir: string;
+  beforeEach(() => { dir = makeTempDir(); });
+  afterEach(() => rmSync(dir, { recursive: true, force: true }));
+
+  it("reads comments and trailing commas as JSONC", () => {
+    const path = join(dir, "devcontainer.json");
+    writeFileSync(path, "{\n // comment\n \"image\": \"alpine\",\n}");
+    expect(readDevcontainerConfigFile(path)).toEqual({ ok: true, config: { image: "alpine" } });
+  });
+
+  it("rejects malformed content and non-object values", () => {
+    const path = join(dir, "devcontainer.json");
+    writeFileSync(path, "nope");
+    expect(readDevcontainerConfigFile(path).ok).toBe(false);
+    writeFileSync(path, "[]");
+    expect(readDevcontainerConfigFile(path).ok).toBe(false);
+  });
+});
+
+describe("container startup lock", () => {
+  let dir: string;
+  beforeEach(() => { dir = makeTempDir(); });
+  afterEach(() => rmSync(dir, { recursive: true, force: true }));
+
+  it("allows only one claimant until release", () => {
+    expect(claimContainerStartup(dir)).toBe(true);
+    expect(existsSync(containerStartLockPath(dir))).toBe(true);
+    expect(claimContainerStartup(dir)).toBe(false);
+    releaseContainerStartup(dir);
+    expect(claimContainerStartup(dir)).toBe(true);
+    releaseContainerStartup(dir);
   });
 });
 
@@ -458,5 +543,175 @@ describe("buildStartArgs", () => {
     const noCacheIdx = args.indexOf("--build-no-cache");
     expect(removeIdx).toBeGreaterThan(-1);
     expect(noCacheIdx).toBeGreaterThan(removeIdx);
+  });
+});
+
+// ── generateOverrideJson — compose configs (issue #20) ─────────────────────
+
+describe("generateOverrideJson — compose configs", () => {
+  let dir: string;
+
+  const composeBase = {
+    name: "repo-devcontainer",
+    dockerComposeFile: ["docker-compose.yml", "docker-compose.local.yml"],
+    initializeCommand: ".devcontainer/init-compose-env.sh",
+    service: "devcontainer",
+    workspaceFolder: "/workspaces/${localWorkspaceFolderBasename}",
+    containerUser: "vscode",
+    remoteUser: "vscode",
+    postCreateCommand: ".devcontainer/post-create.sh",
+  };
+
+  beforeEach(() => {
+    dir = makeTempDir();
+    mkdirSync(join(dir, ".pi"));
+    mkdirSync(join(dir, ".devcontainer"));
+  });
+  afterEach(() => rmSync(dir, { recursive: true, force: true }));
+
+  function writeBase(config: unknown): void {
+    writeFileSync(join(dir, ".devcontainer", "devcontainer.json"), JSON.stringify(config, null, 2));
+  }
+
+  function readOverride(): Record<string, unknown> {
+    return JSON.parse(readFileSync(join(dir, ".pi", "devcontainer.override.json"), "utf8"));
+  }
+
+  it("preserves the base workspaceFolder and injects no workspace fields", () => {
+    writeBase(composeBase);
+    generateOverrideJson(dir);
+    const parsed = readOverride();
+    expect(parsed.workspaceFolder).toBe("/workspaces/${localWorkspaceFolderBasename}");
+    expect(parsed).not.toHaveProperty("workspaceMount");
+    // All base fields are preserved verbatim
+    expect(parsed.dockerComposeFile).toEqual(["docker-compose.yml", "docker-compose.local.yml"]);
+    expect(parsed.service).toBe("devcontainer");
+    expect(parsed.containerUser).toBe("vscode");
+    expect(parsed.remoteUser).toBe("vscode");
+    expect(parsed.initializeCommand).toBe(".devcontainer/init-compose-env.sh");
+    expect(parsed.postCreateCommand).toBe(".devcontainer/post-create.sh");
+  });
+
+  it("treats a string dockerComposeFile as compose-based", () => {
+    writeBase({ name: "x", dockerComposeFile: "docker-compose.yml", service: "app", workspaceFolder: "/work" });
+    generateOverrideJson(dir);
+    const parsed = readOverride();
+    expect(parsed.workspaceFolder).toBe("/work");
+    expect(parsed).not.toHaveProperty("workspaceMount");
+  });
+
+  it("does not add workspaceFolder when the compose base declares none", () => {
+    writeBase({ name: "x", dockerComposeFile: "docker-compose.yml", service: "app" });
+    generateOverrideJson(dir);
+    const parsed = readOverride();
+    expect(parsed).not.toHaveProperty("workspaceFolder");
+    expect(parsed).not.toHaveProperty("workspaceMount");
+    expect(parsed.service).toBe("app");
+  });
+
+  it("still injects workspace overrides for image-based configs", () => {
+    writeBase({ image: "ubuntu:22.04", workspaceFolder: "/wrong" });
+    generateOverrideJson(dir);
+    const parsed = readOverride();
+    expect(parsed.workspaceFolder).toBe("${localWorkspaceFolder}");
+    expect(parsed.workspaceMount).toBe("source=${localWorkspaceFolder},target=${localWorkspaceFolder},type=bind");
+    expect(parsed.image).toBe("ubuntu:22.04");
+  });
+
+  it("regenerates a pre-fix broken compose override without force (issue #20)", () => {
+    writeBase(composeBase);
+    // What a pre-fix version wrote: base fields + the injected pair.
+    writeFileSync(
+      join(dir, ".pi", "devcontainer.override.json"),
+      JSON.stringify({
+        ...composeBase,
+        workspaceMount: "source=${localWorkspaceFolder},target=${localWorkspaceFolder},type=bind",
+        workspaceFolder: "${localWorkspaceFolder}",
+      }, null, 2),
+    );
+    generateOverrideJson(dir, undefined, /* force */ false);
+    const parsed = readOverride();
+    expect(parsed.workspaceFolder).toBe("/workspaces/${localWorkspaceFolderBasename}");
+    expect(parsed).not.toHaveProperty("workspaceMount");
+  });
+
+  it("regenerates an old 2-field stub as a compose copy when the base is compose", () => {
+    writeBase(composeBase);
+    writeFileSync(
+      join(dir, ".pi", "devcontainer.override.json"),
+      JSON.stringify({
+        workspaceMount: "source=${localWorkspaceFolder},target=${localWorkspaceFolder},type=bind",
+        workspaceFolder: "${localWorkspaceFolder}",
+      }),
+    );
+    generateOverrideJson(dir, undefined, /* force */ false);
+    const parsed = readOverride();
+    expect(parsed.dockerComposeFile).toEqual(["docker-compose.yml", "docker-compose.local.yml"]);
+    expect(parsed.workspaceFolder).toBe("/workspaces/${localWorkspaceFolderBasename}");
+    expect(parsed).not.toHaveProperty("workspaceMount");
+  });
+
+  it("leaves a user-customised compose override untouched", () => {
+    writeBase(composeBase);
+    writeFileSync(
+      join(dir, ".pi", "devcontainer.override.json"),
+      JSON.stringify({ ...composeBase, containerUser: "custom-user" }),
+    );
+    generateOverrideJson(dir, undefined, /* force */ false);
+    const parsed = readOverride();
+    expect(parsed.containerUser).toBe("custom-user");
+  });
+
+  it("force=true regenerates even a user-customised compose override", () => {
+    writeBase(composeBase);
+    writeFileSync(
+      join(dir, ".pi", "devcontainer.override.json"),
+      JSON.stringify({ ...composeBase, containerUser: "custom-user" }),
+    );
+    generateOverrideJson(dir, undefined, /* force */ true);
+    const parsed = readOverride();
+    expect(parsed.containerUser).toBe("vscode"); // back to the base value
+    expect(parsed).not.toHaveProperty("workspaceMount");
+  });
+});
+
+// ── isComposeDevcontainerConfig ─────────────────────────────────────────────
+
+describe("isComposeDevcontainerConfig", () => {
+  let dir: string;
+  beforeEach(() => {
+    dir = makeTempDir();
+    mkdirSync(join(dir, ".devcontainer"));
+  });
+  afterEach(() => rmSync(dir, { recursive: true, force: true }));
+
+  it("true for a compose-based .devcontainer/devcontainer.json", () => {
+    writeFileSync(join(dir, ".devcontainer", "devcontainer.json"), JSON.stringify({ dockerComposeFile: "c.yml", service: "app" }));
+    expect(isComposeDevcontainerConfig(dir)).toBe(true);
+  });
+
+  it("true for a root-level .devcontainer.json with an array file list", () => {
+    rmSync(join(dir, ".devcontainer"), { recursive: true, force: true });
+    writeFileSync(join(dir, ".devcontainer.json"), JSON.stringify({ dockerComposeFile: ["a.yml", "b.yml"] }));
+    expect(isComposeDevcontainerConfig(dir)).toBe(true);
+  });
+
+  it("false for an image-based config", () => {
+    writeFileSync(join(dir, ".devcontainer", "devcontainer.json"), JSON.stringify({ image: "ubuntu:22.04" }));
+    expect(isComposeDevcontainerConfig(dir)).toBe(false);
+  });
+
+  it("false when no config exists", () => {
+    expect(isComposeDevcontainerConfig(dir)).toBe(false);
+  });
+
+  it("false when the config is invalid JSON", () => {
+    writeFileSync(join(dir, ".devcontainer", "devcontainer.json"), "{ not json");
+    expect(isComposeDevcontainerConfig(dir)).toBe(false);
+  });
+
+  it("handles comments in the config file", () => {
+    writeFileSync(join(dir, ".devcontainer", "devcontainer.json"), "// comment\n{\"dockerComposeFile\": \"c.yml\", \"service\": \"app\"}\n");
+    expect(isComposeDevcontainerConfig(dir)).toBe(true);
   });
 });
